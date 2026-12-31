@@ -7,8 +7,11 @@
 # 需要联网，并且 Grok 要能写自己的目录（~/.grok）；在 agent 的沙箱里跑不了时会直接说明。
 # 成功：回答输出到 stdout，退出码 0。
 # 失败：stderr 一行 [groking] 提示，退出码：
-#   1  查询失败    3  未安装 Grok CLI    4  未登录
+#   1  查询失败    3  未安装 Grok CLI    4  等待用户登录
 #   5  Grok CLI 版本过旧    6  这个账号在 Grok CLI 里没有 X 搜索能力
+#
+# 登录过期时脚本自己发起登录：后台运行 grok login，在本机打开登录页，把链接写进提示后以 4 退出。
+# 再次运行同一条命令，会先等用户完成授权（最多 5 分钟，GROKING_LOGIN_WAIT 可改），再继续查询。
 set -uo pipefail
 
 fail() { echo "[groking] $2" >&2; exit "$1"; }
@@ -26,6 +29,66 @@ done
 GROK="$(command -v grok 2>/dev/null || true)"
 [ -n "$GROK" ] || GROK="${GROK_HOME:-$HOME/.grok}/bin/grok" # 刚装完、PATH 还没刷新时
 [ -x "$GROK" ] || fail 3 "未安装 Grok CLI。按 references/setup.md 引导用户安装。"
+
+# 正在进行的登录记在这个目录里（pid、log），跨多次运行共用；log 里有验证码，所以只允许自己读。
+LOGIN_DIR="${TMPDIR:-/tmp}/groking-login-$(id -u)"
+LOGIN_WAIT="${GROKING_LOGIN_WAIT:-300}"
+
+login_running() { # 顺带核对命令行，防止 pid 已被别的进程复用
+  local pid
+  pid="$(cat "$LOGIN_DIR/pid" 2>/dev/null)" && [ -n "$pid" ] || return 1
+  ps -p "$pid" -o command= 2>/dev/null | grep -q 'grok.* login'
+}
+
+login_url() { grep -oE 'https://[^[:space:]]+' "$LOGIN_DIR/log" 2>/dev/null | head -n 1; }
+
+fail_login() { # fail_login <开头的说明>：给出登录链接并以 4 退出
+  local url where
+  url="$(login_url)"
+  where="在刚打开的浏览器页面里登录"
+  [ -n "$url" ] && where="点开这个链接登录并确认授权：$url"
+  fail 4 "$1请用户$where 。先把这句话连同链接发给用户，然后立刻重新运行同一条命令，它会等授权完成后自动继续查询。"
+}
+
+start_login() {
+  # 有 pid 但进程已结束，是上一次登录留下的。没有 pid 说明另一个 groking 正在启动登录，不要动它。
+  [ -s "$LOGIN_DIR/pid" ] && ! login_running && rm -rf "$LOGIN_DIR"
+  local mine=0 i=0 url=""
+  if mkdir -m 700 "$LOGIN_DIR" 2>/dev/null; then # mkdir 是原子的：同时运行多个 groking 也只发起一次登录
+    mine=1
+    nohup "$GROK" login </dev/null >"$LOGIN_DIR/log" 2>&1 &
+    echo $! >"$LOGIN_DIR/pid"
+    disown 2>/dev/null
+  fi
+  while [ "$i" -lt 15 ]; do
+    url="$(login_url)"
+    [ -n "$url" ] && break
+    [ "$i" -ge 2 ] && ! login_running && break
+    sleep 1; i=$((i + 1))
+  done
+  if ! login_running; then
+    rm -rf "$LOGIN_DIR"
+    fail 4 "Grok CLI 登录已过期，自动发起登录也没有成功。按 references/setup.md 引导用户手动登录。"
+  fi
+  # 只由发起登录的那个进程开浏览器。SSH 里打开的是远端机器的浏览器，用户看不到，只给链接。
+  if [ "$mine" = 1 ] && [ -n "$url" ] && [ -z "${SSH_CONNECTION:-}" ]; then
+    if command -v open >/dev/null 2>&1; then open "$url"
+    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$url"
+    fi >/dev/null 2>&1
+  fi
+  fail_login "Grok CLI 登录已过期，已发起登录。"
+}
+
+# 上一次运行发起的登录还没完成：等用户授权。
+if login_running; then
+  while login_running; do
+    [ "$SECONDS" -ge "$LOGIN_WAIT" ] && fail_login "还在等待登录，用户尚未授权。"
+    sleep 1
+  done
+  # 等待也占用 agent 的 10 分钟上限，从查询时间里扣掉。
+  left=$((570 - SECONDS))
+  [ "$TIMEOUT" -gt "$left" ] && TIMEOUT="$left"
+fi
 
 # X 搜索在 xAI 服务端运行，所以客户端工具可以全部移除：Grok 在本机没有任何行动能力，
 # 也不会有需要审批却无人应答的调用。工具名取自 Grok 1.0.41，新版本新增的工具由
@@ -86,7 +149,7 @@ ask() { # ask <序号> <问题>：回答写入 N.out，退出码和失败提示�
     if grep -qiE 'permission denied' <<<"$err"; then
       code=1 msg="Grok 无法写入自己的目录（~/.grok），当前沙箱禁止。请在沙箱外运行这条命令。"
     elif grep -qiE 'not signed in|not authenticated|unauthorized|401' <<<"$err"; then
-      code=4 msg="Grok CLI 未登录或登录已过期。按 references/setup.md 引导用户登录。"
+      code=4 msg="Grok CLI 未登录或登录已过期。"
     elif grep -qiE 'unexpected argument|unrecognized (option|argument)' <<<"$err"; then
       code=5 msg="Grok CLI 版本过旧，请用户运行：grok update"
     else
@@ -110,9 +173,8 @@ wait
 
 # 未登录、版本过旧对所有问题都一样，说一次就够。
 first="$(cat "$workdir/1.rc")"
-if [ "$first" = 4 ] || [ "$first" = 5 ]; then
-  fail "$first" "$(cat "$workdir/1.msg")"
-fi
+[ "$first" = 4 ] && start_login
+[ "$first" = 5 ] && fail 5 "$(cat "$workdir/1.msg")"
 
 status=0 n=0
 for q in "$@"; do
